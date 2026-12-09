@@ -2,19 +2,8 @@
 
 declare(strict_types=1);
 
-/**
- * @method RegisterPropertyBoolean(string $string, int $int)
- * @method RegisterPropertyFloat(string $string, int $int)
- * @method RegisterPropertyInteger(string $string, int $int)
- * @method RegisterTimer(string $string, float|int $param, string $string1)
- * @method ReadPropertyInteger(string $string)
- * @method Translate(string $string)
- * @method SetTimerInterval(string $string, float|int $timerIntervalInMilliSec)
- * @method SendDebug(string $string, string $string1, int $int)
- * @method GetIDForIdent(string $string)
- * @method ReadPropertyFloat(string $string)
- * @method ReadPropertyBoolean(string $string)
- */
+require_once __DIR__ . '/../libs/VentilateMath.php';
+
 class VentilateCalculator extends IPSModule
 {
     public function Create()
@@ -22,28 +11,35 @@ class VentilateCalculator extends IPSModule
         //Never delete this line!
         parent::Create();
 
-        //Properties
+        //Source variables
         $this->RegisterPropertyInteger('InnerTemperatureId', 0);
         $this->RegisterPropertyInteger('InnerHumidityId', 0);
         $this->RegisterPropertyInteger('InnerCo2Id', 0);
         $this->RegisterPropertyInteger('OuterTemperatureId', 0);
         $this->RegisterPropertyInteger('OuterHumidityId', 0);
-        $this->RegisterPropertyInteger('AirPressureId', 0);
-		
-		// Co2 handling
-        $this->RegisterPropertyBoolean('RelativeHumidityMode', 0);
+
+        //Ventilation scale (0 - 100)
+        $this->RegisterPropertyBoolean('RelativeHumidityMode', false);
         $this->RegisterPropertyFloat('RelativeHumidityYellowRange', 60);
         $this->RegisterPropertyFloat('RelativeHumidityRedRange', 70);
 
-        $this->RegisterPropertyBoolean('CO2Mode', 0);
+        $this->RegisterPropertyBoolean('CO2Mode', false);
         $this->RegisterPropertyInteger('CO2YellowLevel', 1200);
         $this->RegisterPropertyInteger('CO2RedLevel', 2000);
-		
-        $this->RegisterPropertyInteger('CheckInterval', 15);
-        //$this->RegisterPropertyFloat('DiffValue', 0);
 
-        //Timer
-        $this->RegisterTimer('CheckTimer', $this->ReadPropertyInteger('CheckInterval') * 1000, 'VC_TimerDone($_IPS[\'TARGET\']);');
+        //Fan control
+        $this->RegisterPropertyBoolean('FanMode', false);
+        $this->RegisterPropertyFloat('FanUpperHumidity', 60);
+        $this->RegisterPropertyFloat('FanLowerHumidity', 45);
+        $this->RegisterPropertyFloat('FanMinDifference', 1);
+
+        //Sensor values older than this are ignored (minutes, 0 = never)
+        $this->RegisterPropertyInteger('MaxSensorAge', 180);
+
+        $this->RegisterPropertyInteger('CheckInterval', 15);
+
+        //Timer, started in ApplyChanges when the instance is active
+        $this->RegisterTimer('CheckTimer', 0, 'VC_TimerDone($_IPS[\'TARGET\']);');
 
         if (!IPS_VariableProfileExists('VC.Ventilate')) {
             IPS_CreateVariableProfile('VC.Ventilate', 0);
@@ -53,6 +49,21 @@ class VentilateCalculator extends IPSModule
 
         //Updating legacy profiles to also beeing associative
         IPS_SetVariableProfileValues('VC.Ventilate', 0, 0, 0);
+
+        if (!IPS_VariableProfileExists('VC.AbsoluteHumidity')) {
+            IPS_CreateVariableProfile('VC.AbsoluteHumidity', 2);
+            IPS_SetVariableProfileDigits('VC.AbsoluteHumidity', 1);
+            IPS_SetVariableProfileText('VC.AbsoluteHumidity', '', ' g/m3');
+        }
+
+        if (!IPS_VariableProfileExists('VC.FanStatus')) {
+            IPS_CreateVariableProfile('VC.FanStatus', 1);
+            IPS_SetVariableProfileAssociation('VC.FanStatus', VentilateMath::STATUS_IDLE, $this->Translate('Idle'), '', -1);
+            IPS_SetVariableProfileAssociation('VC.FanStatus', VentilateMath::STATUS_RUNNING, $this->Translate('Fan running'), '', -1);
+            IPS_SetVariableProfileAssociation('VC.FanStatus', VentilateMath::STATUS_OUTSIDE_NOT_DRIER, $this->Translate('Outside air not dry enough'), '', -1);
+            IPS_SetVariableProfileAssociation('VC.FanStatus', VentilateMath::STATUS_TOO_DRY, $this->Translate('Below lower limit'), '', -1);
+            IPS_SetVariableProfileAssociation('VC.FanStatus', VentilateMath::STATUS_NO_DATA, $this->Translate('No valid sensor data'), '', -1);
+        }
 
         $this->RegisterVariableBoolean('Ventilate', $this->Translate('Ventilate'), 'VC.Ventilate');
         $this->RegisterVariableFloat('VentilationScale', $this->Translate('VentilationScale'), '~Valve.F');
@@ -71,97 +82,22 @@ class VentilateCalculator extends IPSModule
         //Never delete this line!
         parent::ApplyChanges();
 
-		if (GetValueBoolean($this->GetIDForIdent('Active')) == 1){
-			$timerIntervalInMilliSec = $this->ReadPropertyInteger('CheckInterval') * 1000;
-			$this->SetTimerInterval('CheckTimer', $timerIntervalInMilliSec);
-			$this->SendDebug("ApplyChanges", "Update timer to " .$timerIntervalInMilliSec. "ms", 0);
-		}
-    }
-	
-	private function CalculateAirVentilation(): bool
-    {
-		$innerTemp = GetValue($this->ReadPropertyInteger('InnerTemperatureId'));
-		$innerRelativeHumidity = GetValue($this->ReadPropertyInteger('InnerHumidityId'));
+        $this->MaintainVariable('AbsoluteHumidityInner', $this->Translate('Absolute humidity inner'), VARIABLETYPE_FLOAT, 'VC.AbsoluteHumidity', 10, true);
+        $this->MaintainVariable('AbsoluteHumidityOuter', $this->Translate('Absolute humidity outer'), VARIABLETYPE_FLOAT, 'VC.AbsoluteHumidity', 11, true);
+        $this->MaintainVariable('AbsoluteHumidityDifference', $this->Translate('Absolute humidity difference'), VARIABLETYPE_FLOAT, 'VC.AbsoluteHumidity', 12, true);
 
-		$outerTemp = GetValue($this->ReadPropertyInteger('OuterTemperatureId'));
-		$outerRelativeHumidity = GetValue($this->ReadPropertyInteger('OuterHumidityId'));
-		
-		$airPressure = GetValue($this->ReadPropertyInteger('AirPressureId'));
-		
-		$absoluteHumidityOuter = $this->GetAbsoluteHumidity($outerTemp, $outerRelativeHumidity, $airPressure);
-		$absoluteHumidityInner = $this->GetAbsoluteHumidity($innerTemp, $innerRelativeHumidity, $airPressure);
-		
-		$shallBeAiredValue = $this->ShallBeAired($absoluteHumidityOuter, $absoluteHumidityInner);
+        $fanMode = $this->ReadPropertyBoolean('FanMode');
+        $this->MaintainVariable('Fan', $this->Translate('Fan'), VARIABLETYPE_BOOLEAN, '~Switch', 20, $fanMode);
+        $this->MaintainVariable('FanStatus', $this->Translate('Fan status'), VARIABLETYPE_INTEGER, 'VC.FanStatus', 21, $fanMode);
 
-		$this->SendDebug("CalculateAirVentilation", "Calculated the ventilation, result: ".$shallBeAiredValue, 0);
-		SetValueBoolean($this->GetIDForIdent('Ventilate'), $shallBeAiredValue);
-        return $shallBeAiredValue;
-	}
-
-    private function CalculateVentilationScaleCo2() : float {
-        $co2Mode = $this->ReadPropertyBoolean('CO2Mode');
-        if($co2Mode == 0){
-            return -1;
-        }
-        $co2YellowRange = $this->ReadPropertyInteger('CO2YellowLevel');
-        $co2RedRange = $this->ReadPropertyInteger('CO2RedLevel');
-
-        $innerRelativeCo2 = GetValue($this->ReadPropertyInteger('InnerCo2Id'));
-
-        if($innerRelativeCo2 < $co2YellowRange){
-            return 0;
-        }elseif ($innerRelativeCo2 > $co2RedRange){
-            return 100;
-        }
-        $scaledDownCo2 = $innerRelativeCo2 - $co2YellowRange;
-        $upperLevel = $co2RedRange - $co2YellowRange;
-
-        return 100 * ($scaledDownCo2 / $upperLevel) ;
-    }
-
-    private function CalculateVentilationScaleHumidity() : float {
-        $humidityMode = $this->ReadPropertyBoolean('RelativeHumidityMode');
-        if($humidityMode == 0){
-            return -1;
-        }
-        $humidityYellowRange = $this->ReadPropertyFloat('RelativeHumidityYellowRange');
-        $humidityRedRange = $this->ReadPropertyFloat('RelativeHumidityRedRange');
-
-        $innerRelativeHumidity = GetValue($this->ReadPropertyInteger('InnerHumidityId'));
-
-        if($innerRelativeHumidity < $humidityYellowRange){
-            return 0;
-        }elseif ($innerRelativeHumidity > $humidityRedRange){
-            return 100;
-        }
-        $scaledDownHumidity = $innerRelativeHumidity - $humidityYellowRange;
-        $upperLevel = $humidityRedRange - $humidityYellowRange;
-
-        return 100 * ($scaledDownHumidity / $upperLevel) ;
-    }
-
-
-    private function SetActive(bool $active)
-    {
-        //Modul aktivieren
-        SetValue($this->GetIDForIdent('Active'), $active);
-		
-		if ($active) {
-			$timerIntervalInMilliSec = $this->ReadPropertyInteger('CheckInterval') * 1000;
-			$this->SetTimerInterval('CheckTimer', $timerIntervalInMilliSec);
-			$this->SendDebug("SetActive", "Enabled next timer in " .$timerIntervalInMilliSec. "ms", 0);
-        } else {
-			$this->SendDebug("SetActive", "Disabled, disable timer", 0);
-			$this->SetTimerInterval('CheckTimer', 0);
-		}
-        return true;
+        $this->UpdateTimer();
     }
 
     public function RequestAction($Ident, $Value)
     {
         switch ($Ident) {
             case 'Active':
-                $this->SetActive($Value);
+                $this->SetActive((bool) $Value);
                 break;
 
             default:
@@ -171,60 +107,141 @@ class VentilateCalculator extends IPSModule
 
     public function TimerDone()
     {
-		$ventilate = $this->CalculateAirVentilation();
-        $this->SendDebug("TimerDone", "Calculate Air Ventilation " .$ventilate, 0);
-        $valueCo2 = $this->CalculateVentilationScaleCo2();
-        $this->SendDebug("TimerDone", "Calculate Ventilation Scale Co2 " .$valueCo2, 0);
-        $valueHumidity = $this->CalculateVentilationScaleHumidity();
-        $this->SendDebug("TimerDone", "Calculate Ventilation Scale Humidity " .$valueHumidity, 0);
+        $innerTemperature = $this->ReadSensor('InnerTemperatureId');
+        $innerHumidity = $this->ReadSensor('InnerHumidityId');
+        $outerTemperature = $this->ReadSensor('OuterTemperatureId');
+        $outerHumidity = $this->ReadSensor('OuterHumidityId');
 
-        $ventilationValue = max($valueCo2, $valueHumidity);
-        if($ventilate){
-            if($ventilationValue >= 0){
-                SetValueFloat($this->GetIDForIdent('VentilationScale'), $ventilationValue);
-            } else {
-                SetValueFloat($this->GetIDForIdent('VentilationScale'), 0);
-            }
-        }else{
-            SetValueFloat($this->GetIDForIdent('VentilationScale'), 0);
+        if ($innerTemperature === null || $innerHumidity === null || $outerTemperature === null || $outerHumidity === null
+            || !VentilateMath::IsPlausible($innerTemperature, $innerHumidity)
+            || !VentilateMath::IsPlausible($outerTemperature, $outerHumidity)) {
+            $this->SendDebug('TimerDone', 'Sensor data missing, outdated or implausible, fan off', 0);
+            $this->SetIfChanged('Ventilate', false);
+            $this->SetIfChanged('VentilationScale', 0.0);
+            $this->UpdateFan(false, VentilateMath::STATUS_NO_DATA);
+            return;
+        }
+
+        $innerHumidity = min($innerHumidity, 100.0);
+        $outerHumidity = min($outerHumidity, 100.0);
+
+        $innerAbsolute = round(VentilateMath::AbsoluteHumidity($innerTemperature, $innerHumidity), 2);
+        $outerAbsolute = round(VentilateMath::AbsoluteHumidity($outerTemperature, $outerHumidity), 2);
+        $this->SetIfChanged('AbsoluteHumidityInner', $innerAbsolute);
+        $this->SetIfChanged('AbsoluteHumidityOuter', $outerAbsolute);
+        $this->SetIfChanged('AbsoluteHumidityDifference', round($innerAbsolute - $outerAbsolute, 2));
+
+        $ventilate = $outerAbsolute < $innerAbsolute;
+        $this->SetIfChanged('Ventilate', $ventilate);
+        $this->SendDebug('TimerDone', 'Absolute humidity inner ' . $innerAbsolute . ', outer ' . $outerAbsolute . ', ventilate ' . ($ventilate ? 'yes' : 'no'), 0);
+
+        $scale = max($this->CalculateVentilationScaleCo2(), $this->CalculateVentilationScaleHumidity($innerHumidity));
+        $this->SetIfChanged('VentilationScale', ($ventilate && $scale >= 0) ? (float) $scale : 0.0);
+
+        if ($this->ReadPropertyBoolean('FanMode')) {
+            $this->CalculateFan($innerHumidity, $innerAbsolute, $outerAbsolute);
         }
     }
-	
-	public function GetAbsoluteHumidity($temperature, $humidity, $airPressure) {
-		$tempInKelvin = $temperature + 273.15;
-		$array = [
-			268 => 401.1,
-			273 => 610.8,
-			278 => 871.8, 
-			283 => 1227.1,
-			288 => 1704.0,
-			290 => 1936.3,
-			293 => 2337.0,
-			298 => 3167,
-			303 => 4241,
-		];
 
-		$oldValue = -1;
-		$interpolatedValue = 0;
+    private function CalculateFan(float $innerHumidity, float $innerAbsolute, float $outerAbsolute): void
+    {
+        $upper = $this->ReadPropertyFloat('FanUpperHumidity');
+        $lower = $this->ReadPropertyFloat('FanLowerHumidity');
+        if ($lower >= $upper) {
+            $this->SendDebug('CalculateFan', 'Lower limit must be below the upper limit, fan off', 0);
+            $this->UpdateFan(false, VentilateMath::STATUS_NO_DATA);
+            return;
+        }
+        if (!$this->GetValue('Active')) {
+            return;
+        }
 
-		foreach($array as $key => $value )
-		{   
-			if($tempInKelvin <= $key){
-				if($oldValue <> -1){
-					$interpolatedValue = ($value + $oldValue) / 2;
-				}else{
-					$interpolatedValue = $value;
-				}
-				break;
-			}elseif($tempInKelvin >= $key){
-				$interpolatedValue = $value;
-				$oldValue = $value;
-			}
-		}
-		return ((($airPressure / 1000) * $humidity / 100 * $interpolatedValue)/(461.5*$tempInKelvin)*1000);
-	}
+        [$fan, $status] = VentilateMath::FanDecision(
+            (bool) $this->GetValue('Fan'),
+            $innerHumidity,
+            $innerAbsolute,
+            $outerAbsolute,
+            $upper,
+            $lower,
+            $this->ReadPropertyFloat('FanMinDifference')
+        );
+        $this->SendDebug('CalculateFan', 'Inner humidity ' . $innerHumidity . ' %, fan ' . ($fan ? 'on' : 'off') . ', status ' . $status, 0);
+        $this->UpdateFan($fan, $status);
+    }
 
-	private function ShallBeAired($absHumidityOuter, $absHumidityInner) {
-		return ($absHumidityOuter< $absHumidityInner);
-	}
+    private function UpdateFan(bool $fan, int $status): void
+    {
+        if (!$this->ReadPropertyBoolean('FanMode')) {
+            return;
+        }
+        $this->SetIfChanged('Fan', $fan);
+        $this->SetIfChanged('FanStatus', $status);
+    }
+
+    private function CalculateVentilationScaleCo2(): float
+    {
+        if (!$this->ReadPropertyBoolean('CO2Mode')) {
+            return -1;
+        }
+        $co2 = $this->ReadSensor('InnerCo2Id');
+        if ($co2 === null) {
+            return -1;
+        }
+        return VentilateMath::Scale($co2, (float) $this->ReadPropertyInteger('CO2YellowLevel'), (float) $this->ReadPropertyInteger('CO2RedLevel'));
+    }
+
+    private function CalculateVentilationScaleHumidity(float $innerHumidity): float
+    {
+        if (!$this->ReadPropertyBoolean('RelativeHumidityMode')) {
+            return -1;
+        }
+        return VentilateMath::Scale($innerHumidity, $this->ReadPropertyFloat('RelativeHumidityYellowRange'), $this->ReadPropertyFloat('RelativeHumidityRedRange'));
+    }
+
+    /**
+     * Value of a source variable, null if it is missing, not numeric or too old.
+     */
+    private function ReadSensor(string $property): ?float
+    {
+        $id = $this->ReadPropertyInteger($property);
+        if ($id <= 0 || !IPS_VariableExists($id)) {
+            return null;
+        }
+        $maxAge = $this->ReadPropertyInteger('MaxSensorAge');
+        if ($maxAge > 0 && (time() - IPS_GetVariable($id)['VariableUpdated']) > $maxAge * 60) {
+            return null;
+        }
+        $value = GetValue($id);
+        return is_numeric($value) ? (float) $value : null;
+    }
+
+    private function SetIfChanged(string $ident, $value): void
+    {
+        if ($this->GetValue($ident) !== $value) {
+            $this->SetValue($ident, $value);
+        }
+    }
+
+    private function SetActive(bool $active): void
+    {
+        $this->SetValue('Active', $active);
+        $this->UpdateTimer();
+
+        if ($active) {
+            $this->SendDebug('SetActive', 'Enabled', 0);
+        } else {
+            $this->SendDebug('SetActive', 'Disabled, fan off', 0);
+            $this->UpdateFan(false, VentilateMath::STATUS_IDLE);
+        }
+    }
+
+    private function UpdateTimer(): void
+    {
+        $interval = 0;
+        if ($this->GetValue('Active')) {
+            $interval = max(1, $this->ReadPropertyInteger('CheckInterval')) * 1000;
+        }
+        $this->SetTimerInterval('CheckTimer', $interval);
+        $this->SendDebug('UpdateTimer', 'Timer interval ' . $interval . ' ms', 0);
+    }
 }

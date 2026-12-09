@@ -29,10 +29,43 @@
          "width": "500px"
       },
       {
-         "type":"SelectVariable",
-         "name":"AirPressureId",
-         "caption":,
-         "width": "500px"
+         "type":"NumberSpinner",
+         "name":"MaxSensorAge",
+         "caption":"Maximum sensor age (0 = ignore)",
+         "suffix":"min",
+         "digits": 0
+      },
+      {
+         "type": "ExpansionPanel",
+         "caption": "Fan Expansion Panel",
+         "items": [
+            {
+               "type": "CheckBox",
+               "name": "FanMode",
+               "caption": "Fan control"
+            },
+            {
+               "type": "NumberSpinner",
+               "name": "FanUpperHumidity",
+               "caption": "Fan on above relative humidity",
+               "suffix": "%",
+               "digits": 1
+            },
+            {
+               "type": "NumberSpinner",
+               "name": "FanLowerHumidity",
+               "caption": "Fan off below relative humidity",
+               "suffix": "%",
+               "digits": 1
+            },
+            {
+               "type": "NumberSpinner",
+               "name": "FanMinDifference",
+               "caption": "Outside air must be drier by",
+               "suffix": "g/m3",
+               "digits": 1
+            }
+         ]
       },
       {
          "type": "ExpansionPanel",
@@ -72,7 +105,7 @@
             {
                "type": "CheckBox",
                "name": "CO2Mode",
-               "caption": "CO2 Modus"
+               "caption": "CO2 mode"
             },
             {
                "type":"SelectVariable",
@@ -104,6 +137,11 @@
       }
    ],
    "actions":[
+      {
+         "type":"Button",
+         "caption":"Calculate now",
+         "onClick":"VC_TimerDone($id);"
+      },
       {
          "type":"TestCenter"
       }

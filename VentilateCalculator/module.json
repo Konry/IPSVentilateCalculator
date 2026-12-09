@@ -2,8 +2,8 @@
     "id": "{F1175E70-99F5-45E0-69F5-E43279904EAD}",
     "name": "VentilateCalculator",
     "type": 3,
-    "vendor": "",
-    "aliases": 
+    "vendor": "JP",
+    "aliases":
     [
         "VentilateCalculator"
     ],
@@ -11,5 +11,5 @@
     "childRequirements": [],
     "implemented": [],
     "prefix": "VC",
-    "url": "https://github.com/Konry/IPSVentilateCalculator/tree/main/IPSVentilateCalculator"
+    "url": "https://github.com/Konry/IPSVentilateCalculator"
 }
